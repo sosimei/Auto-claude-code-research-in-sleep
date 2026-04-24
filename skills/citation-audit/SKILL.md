@@ -1,8 +1,8 @@
 ---
 name: citation-audit
-description: "Zero-context verification that every bibliographic entry in the paper is real, correctly attributed, and used in a context the cited paper actually supports. Uses a fresh cross-model reviewer with web/DBLP/arXiv lookup to catch hallucinated authors, wrong years, fabricated venues, version mismatches, and wrong-context citations (cite present but the cited paper does not establish the claim). Use when user says \"审查引用\", \"check citations\", \"citation audit\", \"verify references\", \"引用核对\", or before submission to ensure bibliography integrity."
+description: "Zero-context verification that every bibliographic entry in the paper is real, correctly attributed, and used in a context the cited paper actually supports. Uses a fresh-context reviewer (default: Claude subagent with web lookup, optional Codex/Oracle) to catch hallucinated authors, wrong years, fabricated venues, version mismatches, and wrong-context citations (cite present but the cited paper does not establish the claim). Use when user says \"审查引用\", \"check citations\", \"citation audit\", \"verify references\", \"引用核对\", or before submission to ensure bibliography integrity."
 argument-hint: [paper-directory-or-bib-file]
-allowed-tools: Bash(*), Read, Grep, Glob, Edit, Write, Agent, mcp__codex__codex, WebSearch, WebFetch
+allowed-tools: Bash(*), Read, Grep, Glob, Edit, Write, Agent, Task, mcp__codex__codex, WebSearch, WebFetch
 ---
 
 # Citation Audit
@@ -38,9 +38,9 @@ The dangerous citation problems are **not** wildly fake citations — those are 
 
 ## Constants
 
-- **REVIEWER_MODEL = `gpt-5.4`** — Used via Codex MCP. Default for cross-model review with web access.
-- **CONTEXT_POLICY = `fresh`** — Each audit run uses a new reviewer thread (REVIEWER_BIAS_GUARD). Never `codex-reply`.
-- **WEB_SEARCH = required** — The reviewer must perform real web/DBLP/arXiv lookups, not pattern-match from memory.
+- **REVIEWER_BACKEND = `claude-subagent`** (default) — Fresh Claude Code subagent (Opus 4.7, `aris-reviewer` persona) invoked via the Task tool. Subagent has WebFetch/WebSearch tools for DBLP/arXiv lookup. No external API required. Override with `— reviewer: codex` (GPT-5.4) or `— reviewer: oracle-pro`. See `shared-references/reviewer-routing.md`.
+- **CONTEXT_POLICY = `fresh`** — Every audit run uses a fresh reviewer context. With `claude-subagent`, every Task call is automatically fresh. With `codex`, never use `codex-reply`.
+- **WEB_SEARCH = required** — The reviewer must perform real web/DBLP/arXiv lookups, not pattern-match from memory. This is why the subagent is allow-listed to WebFetch and WebSearch.
 - **OUTPUT = `CITATION_AUDIT.md`** — Human-readable per-entry verdict report.
 - **STATE = `CITATION_AUDIT.json`** — Machine-readable verdict ledger consumable by downstream tools.
 
@@ -67,17 +67,18 @@ Also build the inverse: for each bib entry, the list of all places it is cited.
 
 Save the extracted contexts to `paper/.aris/citation-audit/contexts.txt` so the reviewer can read it directly. Use the paper-dir-relative path `.aris/citation-audit/contexts.txt` when recording the file in `audited_input_hashes`; do not stage under `/tmp` or other transient locations that the verifier cannot rehash later.
 
-### Step 3: Send each entry to fresh cross-model reviewer
+### Step 3: Send each entry to fresh reviewer
 
-For each bib entry, invoke `mcp__codex__codex` (NOT `codex-reply` — fresh thread per entry, or batch with explicit per-entry isolation):
+**Default (`claude-subagent`)**: every Task call is automatically fresh context. For each bib entry:
 
 ```
-mcp__codex__codex:
-  model: gpt-5.4
-  config: {"model_reasoning_effort": "xhigh"}
-  sandbox: read-only
+Task:
+  subagent_type: aris-reviewer
+  description: "Citation verify <key>"
   prompt: |
-    You are auditing a bibliographic entry. Use web/DBLP/arXiv search.
+    You are auditing a single bibliographic entry. Use your WebSearch and WebFetch
+    tools to look this up on the web / arXiv / DBLP / ACL Anthology / OpenReview.
+    Do NOT pattern-match from memory — we specifically need real online lookups.
 
     ## Bib entry
     @article{key2024example,
@@ -85,7 +86,11 @@ mcp__codex__codex:
     }
 
     ## Where this entry is cited in the paper
-    [paste extracted contexts]
+    Read this file and look for the cite key above:
+      /abs/path/paper/.aris/citation-audit/contexts.txt
+
+    You may also read the cited sections directly:
+      /abs/path/paper/sections/<file>.tex
 
     For this entry, verify:
     1. EXISTENCE: does this paper exist at the claimed arXiv ID / DOI / venue?
@@ -95,13 +100,39 @@ mcp__codex__codex:
     3. CONTEXT: for each use, does the cited paper actually support the surrounding claim?
        Output per-use: SUPPORTS / WEAK / WRONG, with one-sentence reasoning.
 
-    VERDICT: KEEP / FIX / REPLACE / REMOVE
+    ## Output (strict JSON, no markdown fences)
+
+    {
+      "key": "<bib key>",
+      "verdict": "KEEP | FIX | REPLACE | REMOVE",
+      "axis_results": {
+        "existence":  {"status": "YES | NO | UNCERTAIN", "verifying_url": "..."},
+        "metadata":   {"author": "...", "title": "...", "year": "...", "venue": "..."},
+        "context":    [
+          {"file": "sections/X.tex", "line": <int>, "verdict": "SUPPORTS | WEAK | WRONG", "reasoning": "..."}
+        ]
+      },
+      "action_note": "<what specifically to change, if not KEEP>"
+    }
+
+    Verdict policy:
     - KEEP: entry is clean, all uses are appropriate
     - FIX: metadata needs correction; uses are appropriate
     - REPLACE: cite is wrong-context, find a different paper that actually supports the claim
     - REMOVE: entry is hallucinated or unsupportable
 
-    Be honest. If you cannot verify online, say UNCERTAIN; do not guess.
+    Be honest. If you cannot verify online, say UNCERTAIN; do NOT guess.
+```
+
+**With `— reviewer: codex`** (legacy cross-family, may be stronger for web-heavy verification):
+
+```
+mcp__codex__codex:
+  model: gpt-5.4
+  config: {"model_reasoning_effort": "xhigh"}
+  sandbox: read-only
+  prompt: |
+    [same per-entry prompt; Codex performs its own web lookups]
 ```
 
 Save the response to `.aris/traces/citation-audit/<date>_runNN/<key>.md` per the review-tracing protocol.
@@ -215,12 +246,13 @@ Confirm:
 
 ## Key Rules
 
-- **Fresh reviewer thread per audit run** — never reuse prior review context
-- **Web access required** — the reviewer must do real lookups, not memory pattern-match
-- **Wrong-context > metadata** — a real paper used to support a wrong claim is more dangerous than a typo in author name
-- **REPLACE/REMOVE require human approval** — never auto-modify content claims
+- **Fresh reviewer context per audit run** — never reuse prior review state. With `claude-subagent`, each Task call is fresh by construction; with `codex`, never use `codex-reply`.
+- **Web access required** — the reviewer must do real lookups, not memory pattern-match. Subagent has WebFetch/WebSearch; Codex has its own web search.
+- **Wrong-context > metadata** — a real paper used to support a wrong claim is more dangerous than a typo in author name.
+- **REPLACE/REMOVE require human approval** — never auto-modify content claims.
 - **Always emit, never block** — this skill always writes `CITATION_AUDIT.json` with a verdict; the decision to block finalization lives in `paper-writing` Phase 6 + `tools/verify_paper_audits.sh`, driven by the `assurance` level. See "Submission Artifact Emission" below.
-- **Run once per submission** — the audit is wall-clock expensive (web lookups for each entry); not for every save
+- **Run once per submission** — the audit is wall-clock expensive (web lookups for each entry); not for every save.
+- **Cross-family recommended for submission**: the default `claude-subagent` gives you fresh context but shares model family with the executor. For high-stakes submission-gate runs, prefer `— reviewer: codex` or `— reviewer: oracle-pro`.
 
 ## Comparison with Other Audit Skills
 
@@ -242,7 +274,9 @@ Together: code → result → numerical claim → cited claim. Each layer has cr
 
 ## Review Tracing
 
-After each `mcp__codex__codex` reviewer call, save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/citation-audit/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+After each reviewer call (subagent or MCP), save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/citation-audit/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+
+When `backend: claude-subagent`, record `subagent_type: aris-reviewer`, `model: opus`, and the absolute file paths passed in the prompt.
 
 ## Output Contract
 
@@ -273,9 +307,11 @@ The artifact conforms to the schema in `shared-references/assurance-contract.md`
     "sections/3.related.tex":     "sha256:..."
   },
   "trace_path":       ".aris/traces/citation-audit/<date>_run<NN>/",
-  "thread_id":        "<codex mcp thread id>",
-  "reviewer_model":   "gpt-5.4",
+  "reviewer_backend": "claude-subagent | codex | oracle-pro",
+  "reviewer_model":   "opus | gpt-5.4 | gpt-5.4-pro",
   "reviewer_reasoning": "xhigh",
+  "subagent_type":    "aris-reviewer",
+  "thread_id":        "<codex mcp thread id, only for codex backend>",
   "generated_at":     "<UTC ISO-8601>",
   "details": {
     "total_entries":  <int>,
@@ -313,12 +349,9 @@ any file outside the paper dir.
 | Any REPLACE or REMOVE (wrong-context or hallucinated entry)    | `FAIL`           | `wrong_context`       |
 | Web lookups timed out / reviewer invocation failed             | `ERROR`          | `reviewer_error`      |
 
-### Thread independence
+### Context independence
 
-Every invocation uses a fresh `mcp__codex__codex` thread. Never
-`codex-reply`. Do not accept prior audit outputs (PROOF_AUDIT,
-PAPER_CLAIM_AUDIT, EXPERIMENT_LOG) as input — the fresh thread preserves
-reviewer independence per `shared-references/reviewer-independence.md`.
+Every invocation uses a fresh reviewer context. With the default `claude-subagent` backend, every `Task` call is automatically a new subagent with a fresh context window. With `— reviewer: codex`, use `mcp__codex__codex` and never `codex-reply`. Do not accept prior audit outputs (PROOF_AUDIT, PAPER_CLAIM_AUDIT, EXPERIMENT_LOG) as input — fresh context preserves reviewer independence per `shared-references/reviewer-independence.md`.
 
 This skill never blocks by itself; `paper-writing` Phase 6 plus the
 verifier decide whether the verdict blocks finalization based on the

@@ -1,25 +1,29 @@
 ---
 name: proof-checker
-description: Rigorous mathematical proof verification and fixing workflow. Reads a LaTeX proof, identifies gaps via cross-model review (Codex GPT-5.4 xhigh), fixes each gap with full derivations, re-reviews, and generates an audit report. Use when user says "检查证明", "verify proof", "proof check", "审证明", "check this proof", or wants rigorous mathematical verification of a theory paper.
+description: Rigorous mathematical proof verification and fixing workflow. Reads a LaTeX proof, identifies gaps via adversarial review (default: Claude subagent; optional Codex GPT-5.4 xhigh or Oracle Pro), fixes each gap with full derivations, re-reviews, and generates an audit report. Use when user says "检查证明", "verify proof", "proof check", "审证明", "check this proof", or wants rigorous mathematical verification of a theory paper.
 argument-hint: [path-to-tex-file or proof-description]
-allowed-tools: Bash(*), Read, Grep, Glob, Write, Edit, Agent, mcp__codex__codex, mcp__codex__codex-reply
+allowed-tools: Bash(*), Read, Grep, Glob, Write, Edit, Agent, Task, mcp__codex__codex, mcp__codex__codex-reply
 ---
 
 # Proof Checker: Rigorous Mathematical Verification & Fixing
 
-Systematically verify a mathematical proof via cross-model adversarial review, fix identified gaps, re-review until convergence, and generate a detailed audit report with proof-obligation accounting.
+Systematically verify a mathematical proof via adversarial review, fix identified gaps, re-review until convergence, and generate a detailed audit report with proof-obligation accounting.
 
 ## Context: $ARGUMENTS
 
 ## Constants
 
 - MAX_REVIEW_ROUNDS = 3
-- REVIEWER_MODEL = `gpt-5.4` via Codex MCP, reasoning effort always `xhigh`
-- **REVIEWER_BACKEND = `codex`** — Default: Codex MCP (xhigh). Override with `— reviewer: oracle-pro` for GPT-5.4 Pro via Oracle MCP. See `shared-references/reviewer-routing.md`.
+- **REVIEWER_BACKEND = `claude-subagent`** (default) — Fresh Claude Code subagent (Opus 4.7, `aris-reviewer` persona) invoked via the Task tool. No external API required.
+- Override with `— reviewer: codex` (GPT-5.4 via Codex MCP — genuine cross-family, recommended for high-stakes theory papers) or `— reviewer: oracle-pro` (GPT-5.4 Pro via Oracle MCP — strongest reasoning, recommended when proof depth or subtlety matters). See `shared-references/reviewer-routing.md`.
 - AUDIT_DOC: `PROOF_AUDIT.md` at the paper directory root, alongside `main.tex` (cumulative log; when invoked via `/paper-writing`, this is `paper/PROOF_AUDIT.md`)
 - REPORT_TEX: `proof_audit_report.tex` (formal before/after PDF)
 - STATE_FILE: `PROOF_CHECK_STATE.json` (for recovery)
 - SKELETON_DOC: `PROOF_SKELETON.md` (micro-claim inventory)
+
+## Reviewer Independence note (claude-subagent backend)
+
+With the default `claude-subagent` backend, both executor and reviewer are Claude Opus 4.7 — same model family, different context windows. **Mathematical proof review is one of the cases where cross-family review matters most**: shared training data means shared blind spots on particular proof techniques, notation conventions, and "standard-sounding" arguments that are not actually rigorous. The `aris-reviewer` persona is tuned to compensate (demands explicit hypothesis discharge, attempts counterexamples, does not accept "clearly" / "by standard arguments"). For theorem-heavy papers aimed at venues like COLT, STOC, or ICML/NeurIPS theory track, prefer `— reviewer: codex` or `— reviewer: oracle-pro`.
 
 ### Acceptance Gate (objective, replaces subjective scoring)
 
@@ -175,16 +179,24 @@ h_act = Θ(κ^α)  [as κ→0, uniform in π on compact subsets of Π_K, for fix
 ```
 Flag any statement where limit order is ambiguous or uniformity is unclear.
 
-### Phase 1: First Review (Codex GPT-5.4 xhigh)
+### Phase 1: First Review
 
-Submit the **complete proof content** with the following **mandatory reviewer checklist** in the prompt:
+Submit the **complete proof content** with the mandatory reviewer checklist. Persist the full proof content to a stable file path (e.g., `proof_stage/round_01_proof_snapshot.tex`) before invoking the reviewer — the subagent must read it with its own Read tool.
+
+###### `claude-subagent` backend (default)
 
 ```
-mcp__codex__codex:
-  config: {"model_reasoning_effort": "xhigh"}
+Task:
+  subagent_type: aris-reviewer
+  description: "Rigorous proof review R1"
   prompt: |
-    You are performing a rigorous mathematical proof review. For EVERY theorem,
-    lemma, and proposition, check ALL of the following:
+    You are performing a rigorous mathematical proof review.
+
+    Read the proof directly using your Read tool:
+      /abs/path/proof_stage/round_01_proof_snapshot.tex
+      (and any additional .tex files listed at /abs/path/proof_stage/round_01_file_list.txt)
+
+    For EVERY theorem, lemma, and proposition, check ALL of the following:
 
     ## MANDATORY CHECKS
 
@@ -205,23 +217,45 @@ mcp__codex__codex:
     H. DEPENDENCY CONSISTENCY: Detect cycles or forward references to unproven
        results.
 
-    ## OUTPUT FORMAT (per issue)
-    For each issue found, provide:
-    - id: sequential number
-    - status: INVALID / UNJUSTIFIED / UNDERSTATED / OVERSTATED / UNCLEAR
-    - impact: GLOBAL / LOCAL / COSMETIC
-    - category: [from taxonomy]
-    - location: section/equation/line
-    - statement: what the proof claims
-    - why_invalid: why this is wrong or unjustified
-    - counterexample: YES (describe) / NO / CANDIDATE (describe attempt)
-    - affects: which downstream results break if this is wrong
-    - minimal_fix: how to fix it
+    Do NOT accept "clearly" / "by standard arguments" / "it follows" as proof
+    — each such phrase is a RED FLAG and must spawn a micro-claim with explicit
+    justification or be flagged as UNJUSTIFIED_ASSERTION.
 
-    [FULL PROOF CONTENT HERE]
+    ## Output (strict JSON, no markdown fences)
+
+    {
+      "issues": [
+        {
+          "id":           <sequential int>,
+          "status":       "INVALID | UNJUSTIFIED | UNDERSTATED | OVERSTATED | UNCLEAR",
+          "impact":       "GLOBAL | LOCAL | COSMETIC",
+          "severity":     "FATAL | CRITICAL | MAJOR | MINOR",
+          "category":     "<from taxonomy>",
+          "location":     "section/equation/line (absolute line number when possible)",
+          "statement":    "<what the proof claims>",
+          "why_invalid":  "<why this is wrong or unjustified>",
+          "counterexample": "YES (describe) | NO | CANDIDATE (describe attempt)",
+          "affects":      [ "<which downstream results break if this is wrong>" ],
+          "minimal_fix":  "<how to fix it>"
+        }
+      ],
+      "summary": {
+        "total": <int>,
+        "by_severity": { "FATAL": <int>, "CRITICAL": <int>, "MAJOR": <int>, "MINOR": <int> }
+      }
+    }
 ```
 
-**Save the threadId.** Parse into structured issue list. Write to `PROOF_AUDIT.md`.
+###### `codex` backend (recommended for high-stakes theory)
+
+```
+mcp__codex__codex:
+  config: {"model_reasoning_effort": "xhigh"}
+  prompt: |
+    [same mandatory checks; Codex reads full proof via prompt inlining]
+```
+
+**Save the reviewer output** to `proof_stage/round_01_review.json` (and `proof_stage/round_01_review_raw.md` for humans). **For the `codex` backend: save the threadId.** Parse into a structured issue list and append to `PROOF_AUDIT.md`.
 
 ### Phase 1.5: Counterexample Red Team
 
@@ -290,9 +324,42 @@ Log this choice — it is a scope-changing decision when it alters theorem state
 pdflatex -interaction=nonstopmode <file>.tex 2>&1 | grep -E "Error|Warning|undefined"
 ```
 
-### Phase 3: Re-Review (Codex GPT-5.4 xhigh)
+### Phase 3: Re-Review
 
-Use `codex-reply` with saved threadId. Include fix summaries. Request the same mandatory checklist.
+###### `claude-subagent` backend (default)
+
+Persist the updated proof snapshot to `proof_stage/round_NN_proof_snapshot.tex` and invoke a new subagent. The subagent has no memory of prior rounds unless you pass prior-round file paths — pass them explicitly.
+
+```
+Task:
+  subagent_type: aris-reviewer
+  description: "Proof re-review R{N}"
+  prompt: |
+    Round {N}/{MAX_REVIEW_ROUNDS}. Re-review after fixes.
+
+    Read these files using your Read tool:
+      Prior round review: /abs/path/proof_stage/round_{NN-1}_review.json
+      Fix summary:        /abs/path/proof_stage/round_{NN-1}_fixes.md
+      Updated proof:      /abs/path/proof_stage/round_NN_proof_snapshot.tex
+
+    First: judge whether each issue from the prior round was
+    (a) resolved, (b) partially addressed, or (c) unchanged. For each
+    "resolved" claim, VERIFY by reading the fixed section — do not trust
+    the fix summary alone.
+
+    Then: run the full mandatory checklist (A-H) on the updated proof.
+    Flag any NEW issues introduced by the fixes.
+
+    Output (strict JSON, extend Round 1 schema with):
+      "prior_round_resolution": [
+        {"prior_issue_id": <int>, "status": "resolved | partial | unchanged", "evidence": "<file:line>"}
+      ],
+      "new_issues_from_fixes": [ ... same issue schema ... ]
+```
+
+###### `codex` backend
+
+Use `codex-reply` with saved threadId. Include fix summaries in the prompt. Request the same mandatory checklist.
 
 Check acceptance gate. If not met, repeat Phases 2-3 (up to MAX_REVIEW_ROUNDS).
 
@@ -308,15 +375,39 @@ After all fixes, verify the proof as a whole:
 - **No silent assumption strengthening**: Any fix that strengthened assumptions has propagated to the main theorem statement.
 
 #### Independent second review for FATAL/CRITICAL fixes
-For any fix that resolved a FATAL or CRITICAL issue, submit the **fixed section alone** (without showing the previous critique) to a **fresh Codex thread**:
+
+For any fix that resolved a FATAL or CRITICAL issue, submit the **fixed section alone** (without showing the previous critique) to a **fresh reviewer context**. Both backends start a fresh context for this, which is the whole point — the blind reviewer must not see the prior round's framing.
+
+###### `claude-subagent` backend (default)
+
+Persist the fixed section alone to `proof_stage/blind_review_snippet.tex` (no prior critique, no fix summary). Launch a fresh Task call:
+
+```
+Task:
+  subagent_type: aris-reviewer
+  description: "Blind proof section review"
+  prompt: |
+    Blind review. You have NO prior context on this proof or any prior review.
+
+    Read this file using your Read tool:
+      /abs/path/proof_stage/blind_review_snippet.tex
+
+    Check every step for correctness, hidden assumptions, illegal interchanges,
+    and counterexamples. Apply the full mandatory checklist (A-H). Output the
+    same issue schema as Round 1.
+
+    Do NOT attempt to guess prior context or reviewer history — if a step feels
+    "obvious", scrutinize it harder, not less.
+```
+
+###### `codex` backend
 
 ```
 mcp__codex__codex:
   config: {"model_reasoning_effort": "xhigh"}
   prompt: |
     Blind review of the following proof section. You have NOT seen any prior
-    review or discussion. Check every step for correctness, hidden assumptions,
-    illegal interchanges, and counterexamples.
+    review or discussion.
     [FIXED SECTION ONLY]
 ```
 
@@ -382,11 +473,11 @@ Write `PROOF_CHECK_STATE.json`:
 - **WLOG prohibition**: Every "without loss of generality" must have an explicit micro-claim proving the reduction. No free WLOGs.
 - **No silent assumption strengthening**: Any fix that adds conditions must propagate to the theorem statement.
 
-### Cross-model protocol
-- **Claude analyzes, Codex reviews**: Claude reads proof, formulates questions, implements fixes. Codex provides adversarial review.
-- **Codex reasoning always xhigh**: Never downgrade.
-- **Send full content**: Don't summarize — send actual math for line-by-line checking.
-- **Preserve threadId**: Use `codex-reply` for follow-up rounds.
+### Reviewer protocol
+- **Executor analyzes, reviewer adjudicates**: the caller reads the proof, formulates questions, implements fixes. The reviewer (subagent or Codex) provides adversarial review in a fresh context.
+- **Reviewer reasoning depth**: the `claude-subagent` uses Opus 4.7 with its native reasoning (no knob). The `codex` backend MUST use `config: {"model_reasoning_effort": "xhigh"}`.
+- **Send full content**: don't summarize — the reviewer must see actual math for line-by-line checking. With the subagent backend, pass absolute file paths and let the subagent read them directly; with Codex, inline the content.
+- **Round-to-round continuity**: the `claude-subagent` backend simulates Codex's `threadId` by persisting each round's review JSON + fix summary to disk and passing file paths into the next round. The `codex` backend uses `codex-reply` with the saved threadId.
 
 ### Fix quality
 - **Minimal fixes**: Fix exactly what's broken, nothing more.
@@ -433,9 +524,11 @@ The artifact conforms to the schema in `shared-references/assurance-contract.md`
     "sections/4.theory.tex":    "sha256:..."
   },
   "trace_path":       ".aris/traces/proof-checker/<date>_run<NN>/",
-  "thread_id":        "<codex mcp thread id>",
-  "reviewer_model":   "gpt-5.4",
+  "reviewer_backend": "claude-subagent | codex | oracle-pro",
+  "reviewer_model":   "opus | gpt-5.4 | gpt-5.4-pro",
   "reviewer_reasoning": "xhigh",
+  "subagent_type":    "aris-reviewer",
+  "thread_id":        "<codex mcp thread id, only for codex backend>",
   "generated_at":     "<UTC ISO-8601>",
   "details": {
     "theorems_audited": <int>,
@@ -474,13 +567,9 @@ files outside the paper dir.
 MAJOR issues alone map to `WARN` or `FAIL` at the reviewer's discretion and
 must carry an explicit justification in `summary` + `details.issues`.
 
-### Thread independence
+### Context independence
 
-Every invocation uses a fresh `mcp__codex__codex` thread. Never
-`codex-reply` across proof-checker runs. Do not accept prior audit outputs
-(PAPER_CLAIM_AUDIT, CITATION_AUDIT, EXPERIMENT_LOG) as input — the fresh
-thread preserves reviewer independence per
-`shared-references/reviewer-independence.md`.
+Every invocation uses a fresh reviewer context. With the default `claude-subagent` backend, every `Task` call is a fresh subagent (no memory between calls). With `— reviewer: codex`, use a fresh `mcp__codex__codex` thread (never `codex-reply` across proof-checker runs). Within a single run, round-to-round continuity is achieved by passing prior-round review files (subagent) or threadId (codex). Do not accept prior audit outputs from other skills (PAPER_CLAIM_AUDIT, CITATION_AUDIT, EXPERIMENT_LOG) as input — fresh context preserves reviewer independence per `shared-references/reviewer-independence.md`.
 
 This skill never blocks by itself; `paper-writing` Phase 6 plus the
 verifier decide whether the verdict blocks finalization based on the

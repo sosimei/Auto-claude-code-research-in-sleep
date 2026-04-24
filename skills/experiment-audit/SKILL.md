@@ -1,11 +1,11 @@
 ---
 name: experiment-audit
-description: "Audit experiment integrity before claiming results. Uses cross-model review (GPT-5.4) to check for fake ground truth, score normalization fraud, phantom results, and insufficient scope. Use when user says \"审计实验\", \"check experiment integrity\", \"audit results\", \"实验诚实度\", or after experiments complete before writing claims."
+description: "Audit experiment integrity before claiming results. Uses an independent reviewer (default: Claude subagent, optional Codex/Oracle) to check for fake ground truth, score normalization fraud, phantom results, and insufficient scope. Use when user says \"审计实验\", \"check experiment integrity\", \"audit results\", \"实验诚실도\", or after experiments complete before writing claims."
 argument-hint: [experiment-dir-or-results-path]
-allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob, Agent, mcp__codex__codex, mcp__codex__codex-reply
+allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob, Agent, Task, mcp__codex__codex, mcp__codex__codex-reply
 ---
 
-# Experiment Audit: Cross-Model Integrity Verification
+# Experiment Audit: Independent Integrity Verification
 
 Audit experiment integrity for: **$ARGUMENTS**
 
@@ -21,13 +21,16 @@ These are NOT intentional deception — they are failure modes of optimizing age
 
 ## Core Principle
 
-**The executor (Claude) collects file paths. The reviewer (GPT-5.4) reads code and judges integrity. The executor does NOT participate in integrity judgment.**
+**The executor collects file paths. The reviewer reads code and judges integrity. The executor does NOT participate in integrity judgment.**
 
 This follows `shared-references/reviewer-independence.md` and `shared-references/experiment-integrity.md`.
 
+Note: in the default `claude-subagent` backend, executor and reviewer are both Claude models but run in **separate context windows**. This is a weaker independence guarantee than cross-family review (use `— reviewer: codex` for that); the `aris-reviewer` persona is tuned to compensate with adversarial-by-default behavior. For high-stakes audits before submission, run a second pass with `— reviewer: codex` or `— reviewer: oracle-pro`.
+
 ## Constants
 
-- **REVIEWER_BACKEND = `codex`** — Default: Codex MCP (xhigh). Override with `— reviewer: oracle-pro` for GPT-5.4 Pro via Oracle MCP. See `shared-references/reviewer-routing.md`.
+- **REVIEWER_BACKEND = `claude-subagent`** (default) — Fresh Claude Code subagent (Opus 4.7, `aris-reviewer` persona) invoked via the Task tool. No external API required.
+- Override with `— reviewer: codex` for GPT-5.4 via Codex MCP (genuine cross-family), or `— reviewer: oracle-pro`. See `shared-references/reviewer-routing.md`.
 
 ## Workflow
 
@@ -47,26 +50,28 @@ Scan project directory for:
 
 **DO NOT summarize, interpret, or explain any file content.** Only collect paths.
 
-### Step 2: Send to Reviewer (GPT-5.4 via Codex MCP)
+### Step 2: Send to Reviewer
 
-Pass ONLY file paths and the audit checklist to the reviewer. The reviewer reads everything directly.
+Pass ONLY absolute file paths and the audit checklist to the reviewer. The reviewer reads everything directly — do NOT summarize file contents in the prompt.
+
+**Default (`claude-subagent`):**
 
 ```
-mcp__codex__codex:
-  model: gpt-5.4
-  config: {"model_reasoning_effort": "xhigh"}
-  sandbox: read-only
-  cwd: [project directory]
+Task:
+  subagent_type: aris-reviewer
+  description: "Experiment integrity audit"
   prompt: |
-    You are an experiment integrity auditor. Read ALL files listed below
-    and check for the following fraud patterns.
+    You are an experiment integrity auditor. Read ALL files listed below using
+    your own Read / Grep / Glob tools and check for the following fraud patterns.
+    Do NOT rely on any summary the caller may provide — the integrity question
+    IS whether the caller's framing matches what the code actually does.
 
-    Files to read:
-    - Evaluation scripts: [list paths]
-    - Result files: [list paths]
-    - Experiment tracker: [list paths]
-    - Paper claims: [list paths]
-    - Config files: [list paths]
+    Files to read (absolute paths):
+    - Evaluation scripts: [list absolute paths]
+    - Result files:       [list absolute paths]
+    - Experiment tracker: [list absolute paths]
+    - Paper claims:       [list absolute paths]
+    - Config files:       [list absolute paths]
 
     ## Audit Checklist
 
@@ -114,16 +119,37 @@ mcp__codex__codex:
     - simulation_only: simulated environment
     - human_eval: human judges
 
-    ## Output Format
+    ## Output (strict JSON, no markdown fences)
 
-    For each check (A-F), report:
-    - Status: PASS | WARN | FAIL
-    - Evidence: exact file:line references
-    - Details: what specifically was found
+    {
+      "overall_verdict": "PASS | WARN | FAIL",
+      "checks": {
+        "gt_provenance":       {"status": "PASS|WARN|FAIL", "evidence": "<file:line refs>", "details": "..."},
+        "score_normalization": {"status": "...", "evidence": "...", "details": "..."},
+        "result_existence":    {"status": "...", "evidence": "...", "details": "..."},
+        "dead_code":           {"status": "...", "evidence": "...", "details": "..."},
+        "scope":               {"status": "...", "evidence": "...", "details": "..."},
+        "eval_type":           "real_gt | synthetic_proxy | self_supervised_proxy | simulation_only | human_eval"
+      },
+      "claim_impact": [
+        {"claim_id": "C1", "impact": "supported | needs_qualifier | unsupported", "reason": "..."},
+        ...
+      ]
+    }
 
-    Overall verdict: PASS | WARN | FAIL
-    
-    Be thorough. Read every eval script line by line.
+    Be thorough. Read every eval script line by line. Do NOT grade-inflate.
+```
+
+**With `— reviewer: codex`** (legacy cross-family):
+
+```
+mcp__codex__codex:
+  model: gpt-5.4
+  config: {"model_reasoning_effort": "xhigh"}
+  sandbox: read-only
+  cwd: [project directory]
+  prompt: |
+    [same checklist; Codex reads the repo via its sandbox]
 ```
 
 ### Step 3: Parse and Write Report (Executor — Claude)
@@ -134,7 +160,7 @@ Parse the reviewer's response and write `EXPERIMENT_AUDIT.md`:
 # Experiment Audit Report
 
 **Date**: [today]
-**Auditor**: GPT-5.4 xhigh (cross-model, read-only)
+**Auditor**: [claude-subagent (aris-reviewer, opus) | gpt-5.4-xhigh | gpt-5.4-pro]
 **Project**: [project name]
 
 ## Overall Verdict: [PASS | WARN | FAIL]
@@ -174,7 +200,7 @@ Also write `EXPERIMENT_AUDIT.json` for machine consumption:
 ```json
 {
   "date": "2026-04-10",
-  "auditor": "gpt-5.4-xhigh",
+  "auditor": "claude-subagent:aris-reviewer:opus",
   "overall_verdict": "warn",
   "integrity_status": "warn",
   "checks": {
@@ -252,7 +278,8 @@ if EXPERIMENT_AUDIT.json exists AND integrity_status == "fail":
 - **Reviewer independence**: executor collects paths, reviewer judges. Period.
 - **Never block**: warn loudly, never halt the pipeline.
 - **File-as-switch**: no EXPERIMENT_AUDIT.md = skill was never run = zero impact on existing behavior.
-- **Cross-model**: the reviewer MUST be a different model family from the executor.
+- **Fresh-context reviewer**: the reviewer MUST run in a separate context window. Default `claude-subagent` enforces this via the Task tool; `— reviewer: codex` enforces it via MCP.
+- **Cross-family is stronger but optional**: for high-stakes pre-submission audits, prefer `— reviewer: codex` or `— reviewer: oracle-pro` over the default.
 - **Honest about limits**: the audit catches common patterns, not all possible fraud. It is a safety net, not a guarantee.
 
 ## Acknowledgements
@@ -261,4 +288,6 @@ Motivated by community-reported integrity issues (#57, #131) where executor agen
 
 ## Review Tracing
 
-After each `mcp__codex__codex` or `mcp__codex__codex-reply` reviewer call, save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/<skill>/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+After each reviewer call (subagent or MCP), save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/<skill>/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+
+When `backend: claude-subagent`, record `subagent_type: aris-reviewer`, `model: opus`, and the list of absolute file paths passed in the prompt (this is the subagent-equivalent of a Codex threadId).

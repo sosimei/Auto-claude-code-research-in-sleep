@@ -1,8 +1,8 @@
 ---
 name: paper-claim-audit
-description: "Zero-context verification that every number, comparison, and scope claim in the paper matches raw result files. Uses a fresh cross-model reviewer with NO prior context to prevent confirmation bias. Use when user says \"审查论文数据\", \"check paper claims\", \"verify numbers\", \"论文数字核对\", or before submission to ensure paper-to-evidence fidelity."
+description: "Zero-context verification that every number, comparison, and scope claim in the paper matches raw result files. Uses a fresh-context reviewer (default: Claude subagent, optional Codex) with NO prior context to prevent confirmation bias. Use when user says \"审查论文数据\", \"check paper claims\", \"verify numbers\", \"论文数字核对\", or before submission to ensure paper-to-evidence fidelity."
 argument-hint: [paper-directory]
-allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob, Agent, mcp__codex__codex
+allowed-tools: Bash(*), Read, Write, Edit, Grep, Glob, Agent, Task, mcp__codex__codex
 ---
 
 # Paper Claim Audit: Zero-Context Evidence Verification
@@ -76,24 +76,31 @@ NARRATIVE_REPORT.md, PAPER_PLAN.md, findings.md
 Any .md file that is an executor-written summary
 ```
 
-### Step 2: Fresh Reviewer Audit (GPT-5.4 — NEW thread, no reply)
+### Step 2: Fresh Reviewer Audit (fresh context, no continuation)
 
-**CRITICAL: Use `mcp__codex__codex` (new thread), NEVER `mcp__codex__codex-reply`.** Every run must be a fresh context.
+**CRITICAL: every invocation must use a fresh context.** With the default `claude-subagent` backend, every Task call is automatically a fresh context (subagents have no memory between calls). With `— reviewer: codex`, use `mcp__codex__codex` (new thread), NEVER `mcp__codex__codex-reply`.
+
+### Reviewer independence note (Claude subagent backend)
+
+In the default backend, the reviewer subagent is still a Claude model. Its context window is fresh and isolated from the executor, but it shares training data with the executor — a weaker guarantee than cross-family review. For submission-gate audits, prefer `— reviewer: codex` or `— reviewer: oracle-pro` to get true cross-family independence. The `aris-reviewer` persona is tuned to resist grade inflation, but it cannot fully substitute for a different model family.
+
+### Subagent call (default `claude-subagent`)
 
 ```
-mcp__codex__codex:
-  model: gpt-5.4
-  config: {"model_reasoning_effort": "xhigh"}
+Task:
+  subagent_type: aris-reviewer
+  description: "Paper claim audit"
   prompt: |
     You are a paper-to-evidence auditor. You have ZERO prior context about
-    this research. You will receive only paper source files and raw result
-    files. Your job is to verify that every number in the paper exactly
-    matches the raw evidence.
+    this research. Read only the files at the absolute paths below using
+    your own Read tool. Do NOT rely on any summary from the caller — the
+    entire point of this audit is to bypass the caller's framing and compare
+    paper claims against raw data directly.
 
-    Paper files to read:
+    Paper files to read (absolute paths):
     [list .tex file paths]
 
-    Result files to read:
+    Result files to read (absolute paths):
     [list .json/.csv/.yaml file paths]
 
     ## Audit Protocol
@@ -139,20 +146,34 @@ mcp__codex__codex:
        but only tested on 2 datasets
        Rule: check if language matches actual evaluation scope
 
-    ## Output Format (per claim)
-    For each claim, report:
-    - claim_id: sequential number
-    - location: section/table/figure
-    - paper_text: exact quote from paper
-    - paper_value: the number claimed
-    - evidence_file: which raw file
-    - evidence_value: the actual number
-    - status: exact_match | rounding_ok | ambiguous_mapping |
-              missing_evidence | config_mismatch | aggregation_mismatch |
-              number_mismatch | scope_overclaim | unsupported_claim
-    - details: explanation if not exact_match
+    ## Output (strict JSON, no markdown fences)
 
-    Overall verdict: PASS | WARN | FAIL
+    {
+      "overall_verdict": "PASS | WARN | FAIL",
+      "claims": [
+        {
+          "claim_id":       <int>,
+          "location":       "section/table/figure",
+          "paper_text":     "<exact quote from paper>",
+          "paper_value":    "<the number claimed>",
+          "evidence_file":  "<absolute path>",
+          "evidence_value": "<the actual number>",
+          "status":         "exact_match | rounding_ok | ambiguous_mapping | missing_evidence | config_mismatch | aggregation_mismatch | number_mismatch | scope_overclaim | unsupported_claim",
+          "details":        "<explanation if not exact_match>"
+        },
+        ...
+      ]
+    }
+```
+
+### Codex MCP call (`— reviewer: codex`)
+
+```
+mcp__codex__codex:
+  model: gpt-5.4
+  config: {"model_reasoning_effort": "xhigh"}
+  prompt: |
+    [same audit protocol; Codex reads the files via its sandbox]
 ```
 
 ### Step 3: Write Report (Executor — Claude)
@@ -163,7 +184,7 @@ Parse the reviewer's response and write `PAPER_CLAIM_AUDIT.md`:
 # Paper Claim Audit Report
 
 **Date**: [today]
-**Auditor**: GPT-5.4 xhigh (fresh zero-context thread)
+**Auditor**: [claude-subagent:aris-reviewer:opus (fresh zero-context) | gpt-5.4-xhigh (fresh thread) | gpt-5.4-pro]
 **Paper**: [paper title from tex]
 
 ## Overall Verdict: [PASS | WARN | FAIL]
@@ -236,15 +257,17 @@ Same pattern as `/experiment-audit`:
 
 ## Key Rules
 
-- **Fresh thread EVERY run.** Never use `codex-reply`. Never carry context.
+- **Fresh context EVERY run.** With `claude-subagent`, every Task call is automatically fresh. With `codex`, never use `codex-reply`. Never carry context.
 - **Zero executor interpretation.** Only file paths. No summaries.
 - **Only raw results.** No EXPERIMENT_LOG, no AUTO_REVIEW, no human summaries.
 - **Rounding rule.** Only standard rounding to displayed precision. 84.7% → 84.7% or 85% is OK. 84.7% → 85.3% is NOT OK.
-- **Cross-model.** Reviewer must be a different model family from executor.
+- **Fresh context is required; cross-family is recommended for submission.** Default `claude-subagent` gives you fresh context but shares a model family with the executor. For high-stakes pre-submission audits, route through `— reviewer: codex` or `— reviewer: oracle-pro` for true cross-family independence.
 
 ## Review Tracing
 
-After each `mcp__codex__codex` or `mcp__codex__codex-reply` reviewer call, save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/<skill>/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+After each reviewer call (subagent or MCP), save the trace following `shared-references/review-tracing.md`. Use `tools/save_trace.sh` or write files directly to `.aris/traces/<skill>/<date>_run<NN>/`. Respect the `--- trace:` parameter (default: `full`).
+
+When `backend: claude-subagent`, record `subagent_type: aris-reviewer`, `model: opus`, and the absolute file paths passed in the prompt (the subagent-equivalent of a Codex threadId).
 
 ## Submission Artifact Emission
 
@@ -269,9 +292,11 @@ The artifact conforms to the schema in `shared-references/assurance-contract.md`
     "/abs/path/to/results/run_2026_04_19.json": "sha256:..."
   },
   "trace_path":       ".aris/traces/paper-claim-audit/<date>_run<NN>/",
-  "thread_id":        "<codex mcp thread id>",
-  "reviewer_model":   "gpt-5.4",
+  "reviewer_backend": "claude-subagent | codex | oracle-pro",
+  "reviewer_model":   "opus | gpt-5.4 | gpt-5.4-pro",
   "reviewer_reasoning": "xhigh",
+  "subagent_type":    "aris-reviewer",
+  "thread_id":        "<codex mcp thread id, only for codex backend>",
   "generated_at":     "<UTC ISO-8601>",
   "details": {
     "total_claims":   <int>,
@@ -309,13 +334,9 @@ external `results/` dirs. The verifier resolves relative entries via
 | Any material mismatch (wrong number, config mismatch) | `FAIL`           | `claim_mismatch`      |
 | Reviewer invocation failed (network / malformed)      | `ERROR`          | `reviewer_error`      |
 
-### Thread independence
+### Context independence
 
-Every invocation uses a fresh `mcp__codex__codex` thread. Never
-`codex-reply`. Do not accept prior audit outputs (PROOF_AUDIT, CITATION_AUDIT,
-EXPERIMENT_LOG, AUTO_REVIEW summaries) as input to this audit — the fresh
-thread preserves reviewer independence per
-`shared-references/reviewer-independence.md`.
+Every invocation uses a fresh reviewer context. With the default `claude-subagent` backend, every `Task` call starts a new subagent with a fresh context window — there is no API knob equivalent to `codex-reply` available, so this is automatic. With `— reviewer: codex`, use `mcp__codex__codex` and never `codex-reply`. Do not accept prior audit outputs (PROOF_AUDIT, CITATION_AUDIT, EXPERIMENT_LOG, AUTO_REVIEW summaries) as input to this audit — fresh context preserves reviewer independence per `shared-references/reviewer-independence.md`.
 
 ### Human-readable sibling
 
