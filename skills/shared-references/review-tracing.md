@@ -2,14 +2,21 @@
 
 ## Purpose
 
-Save full prompt/response pairs for every cross-model reviewer call, enabling:
-- **Reviewer-independence audit**: verify the executor only passed file paths, not summaries
-- **Reproducibility**: threadId preservation allows conversation continuation
-- **Meta-optimize input**: richer data for harness improvement analysis
+Save full prompt/response pairs for every reviewer call (subagent or MCP), enabling:
+- **Reviewer-independence audit**: verify the executor only passed file paths, not summaries.
+- **Reproducibility**: threadId (codex) or prior-review file paths (claude-subagent) preserve conversation continuation.
+- **Meta-optimize input**: richer data for harness improvement analysis.
 
 ## When to Trace
 
-After **every** `mcp__codex__codex` or `mcp__codex__codex-reply` call that serves a reviewer/critique function. This includes review scoring, experiment auditing, claim verification, idea critique, and patch gating.
+After **every** reviewer call that serves a review/critique function, regardless of backend:
+
+- `Task(subagent_type=aris-reviewer, ...)` — the default `claude-subagent` backend.
+- `mcp__codex__codex` / `mcp__codex__codex-reply` — the `codex` backend.
+- `mcp__oracle__consult` — the `oracle-pro` backend.
+- `codex exec` invocations when used in nightmare-difficulty review loops.
+
+This includes review scoring, experiment auditing, claim verification, idea critique, and patch gating.
 
 Do NOT trace: purely informational LLM calls (e.g., `codex exec` for code generation that is not a review).
 
@@ -61,12 +68,33 @@ If the `tools/save_trace.sh` script is not available (e.g., on Codex CLI), write
 ```
 
 ### `NNN-<purpose>.request.json`
+
+For the default `claude-subagent` backend:
+
+```json
+{
+  "call_number": 1,
+  "purpose": "round-1-review",
+  "timestamp": "2026-04-15T14:31:00+08:00",
+  "tool": "Task",
+  "backend": "claude-subagent",
+  "subagent_type": "aris-reviewer",
+  "model": "opus",
+  "files_referenced": ["paper/sections/3_method.tex", "results/table1.csv"],
+  "prior_round_files": ["review-stage/round_00_review.json"],
+  "prompt": "<full prompt text>"
+}
+```
+
+For the `codex` backend:
+
 ```json
 {
   "call_number": 1,
   "purpose": "round-1-review",
   "timestamp": "2026-04-15T14:31:00+08:00",
   "tool": "mcp__codex__codex",
+  "backend": "codex",
   "model": "gpt-5.4",
   "config": {"model_reasoning_effort": "xhigh"},
   "files_referenced": ["paper/sections/3_method.tex", "results/table1.csv"],
@@ -75,20 +103,26 @@ If the `tools/save_trace.sh` script is not available (e.g., on Codex CLI), write
 ```
 
 ### `NNN-<purpose>.response.md`
+
 The reviewer's full response, verbatim. No truncation, no summarization.
 
 ### `NNN-<purpose>.meta.json`
+
 ```json
 {
   "call_number": 1,
   "purpose": "round-1-review",
   "timestamp": "2026-04-15T14:33:00+08:00",
+  "backend": "claude-subagent | codex | oracle-pro",
+  "subagent_type": "aris-reviewer",
+  "model": "opus | gpt-5.4 | gpt-5.4-pro",
   "thread_id": "019d8fe0-b25d-...",
-  "model": "gpt-5.4",
   "duration_ms": 142000,
   "status": "ok"
 }
 ```
+
+Note: `thread_id` is populated only for the `codex` backend. For `claude-subagent`, round-to-round continuity is via `prior_round_files` in the next round's request.json.
 
 ## Configuration
 

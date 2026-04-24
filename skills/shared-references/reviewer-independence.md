@@ -4,7 +4,9 @@
 
 **Content must reach the reviewer unfiltered. The executor points to files and sets the review task; the reviewer reads and judges independently.**
 
-Cross-model adversarial collaboration only works if the reviewer forms its own assessment from primary artifacts. If the executor pre-digests, summarizes, or interprets content before passing it to the reviewer, the reviewer is evaluating the executor's framing — not the actual work. This re-introduces the correlated blind spots that heterogeneous review is designed to avoid.
+Adversarial collaboration only works if the reviewer forms its own assessment from primary artifacts. If the executor pre-digests, summarizes, or interprets content before passing it to the reviewer, the reviewer is evaluating the executor's framing — not the actual work. This re-introduces the correlated blind spots that independent review is designed to avoid.
+
+This applies to every reviewer backend: Claude subagents (`Task(subagent_type=aris-reviewer)`), Codex MCP (`mcp__codex__codex`), and Oracle MCP (`mcp__oracle__consult`). The subagent backend gives you fresh-context independence; the Codex/Oracle backends give you cross-family independence on top of that. In ALL cases, the executor must pass file paths, not summaries.
 
 ## What CAN be passed to the reviewer
 
@@ -36,16 +38,37 @@ Cross-model adversarial collaboration only works if the reviewer forms its own a
 
 ## Correct pattern
 
+Default `claude-subagent` backend:
+
+```
+Task:
+  subagent_type: aris-reviewer
+  description: "Senior ML review"
+  prompt: |
+    Review the following research project as a senior ML reviewer.
+
+    Read these files directly using your Read tool:
+    - Proposal:           /path/to/PROPOSAL.md
+    - Experiment results: /path/to/EXPERIMENT_LOG.md
+    - Paper draft:        /path/to/paper/main.tex
+    - Code:               /path/to/src/
+
+    Form your own assessment from the files. Score 1-10 on: novelty,
+    soundness, clarity, significance.
+```
+
+`codex` backend:
+
 ```
 mcp__codex__codex:
   prompt: |
     Review the following research project as a senior ML reviewer.
 
     Files to read:
-    - Proposal: /path/to/PROPOSAL.md
+    - Proposal:           /path/to/PROPOSAL.md
     - Experiment results: /path/to/EXPERIMENT_LOG.md
-    - Paper draft: /path/to/paper/main.tex
-    - Code: /path/to/src/
+    - Paper draft:        /path/to/paper/main.tex
+    - Code:               /path/to/src/
 
     Please read all files yourself and provide a complete review.
     Score 1-10 on: novelty, soundness, clarity, significance.
@@ -54,7 +77,7 @@ mcp__codex__codex:
 ## Incorrect pattern
 
 ```
-mcp__codex__codex:
+Task (or mcp__codex__codex):
   prompt: |
     The main contribution is a new loss function that improves by 15%.
     However, I noticed the ablation is incomplete.
@@ -64,7 +87,7 @@ mcp__codex__codex:
 
 ## When to apply
 
-This protocol applies to ALL cross-model review calls in ARIS:
+This protocol applies to ALL reviewer calls in ARIS:
 - `/research-review` — paper review
 - `/auto-review-loop` — iterative review
 - `/paper-plan` — outline review
@@ -72,8 +95,11 @@ This protocol applies to ALL cross-model review calls in ARIS:
 - `/paper-figure` — figure quality review
 - `/rebuttal` — stress test
 - `/meta-optimize` — patch review
-- Any skill that sends artifacts to `mcp__codex__codex` or `mcp__codex__codex-reply`
+- Any skill that invokes `Task(subagent_type=aris-reviewer)`, `mcp__codex__codex`/`codex-reply`, or `mcp__oracle__consult` for a review purpose.
 
-## Exception
+## Multi-round continuity
 
-Multi-round review within the SAME thread (`codex-reply`) may reference the reviewer's own previous feedback to check resolution — but still must not include executor interpretations of that feedback.
+Multi-round review may reference the reviewer's own previous feedback to check resolution — but must not include executor interpretations of that feedback.
+
+- `codex` backend: use `codex-reply` with the saved threadId.
+- `claude-subagent` backend: subagents have no persistent state, so the executor MUST persist each round's review JSON to disk and pass the file paths into the next round's prompt (e.g., `review-stage/round_NN_review.json`). The subagent reads its own prior output; the executor does not summarize it.
